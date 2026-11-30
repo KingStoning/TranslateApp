@@ -33,6 +33,38 @@ object AutoTranslate {
             .edit().putBoolean(KEY_WEB, enabled).apply()
     }
 
+    /** 翻译卡片显示位置 */
+    enum class CardPosition(val label: String) {
+        TOP("顶部"),
+        BOTTOM("底部"),
+        /** 选中的文字在上半屏时放到底部，否则放顶部，避免挡住选中内容 */
+        AUTO("自动避让")
+    }
+
+    private const val KEY_POSITION = "card_position"
+
+    fun cardPosition(context: Context): CardPosition {
+        val name = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_POSITION, CardPosition.TOP.name)
+        return CardPosition.entries.firstOrNull { it.name == name } ?: CardPosition.TOP
+    }
+
+    fun setCardPosition(context: Context, position: CardPosition) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_POSITION, position.name).apply()
+    }
+
+    /**
+     * 卡片是否放到底部。
+     * @param selectionInUpperHalf 选中内容是否在上半屏；不知道时传 null（自动避让模式下放顶部）
+     */
+    fun cardAtBottom(context: Context, selectionInUpperHalf: Boolean?): Boolean =
+        when (cardPosition(context)) {
+            CardPosition.TOP -> false
+            CardPosition.BOTTOM -> true
+            CardPosition.AUTO -> selectionInUpperHalf == true
+        }
+
     /** 选中内容最长多少字符时自动弹出（太长多半是误选整段） */
     const val MAX_LENGTH = 2000
 

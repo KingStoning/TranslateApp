@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.*
@@ -90,6 +91,7 @@ private fun SettingsScreen(
     }
     var autoTranslateEnabled by remember { mutableStateOf(AutoTranslate.isEnabled(context)) }
     var autoTranslateWebEnabled by remember { mutableStateOf(AutoTranslate.isWebEnabled(context)) }
+    var cardPosition by remember { mutableStateOf(AutoTranslate.cardPosition(context)) }
     var accessibilityOn by remember { mutableStateOf(isAccessibilityServiceOn(context)) }
     var autoEnablePermission by remember { mutableStateOf(AccessibilityEnabler.hasPermission(context)) }
     var autoKeepOn by remember { mutableStateOf(AccessibilityEnabler.isAutoEnableOn(context)) }
@@ -336,6 +338,42 @@ private fun SettingsScreen(
                     AutoTranslate.setWebEnabled(context, enabled)
                 }
             )
+
+            // 翻译卡片位置
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.VerticalAlignTop,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("翻译卡片位置", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "自动避让：选中的文字在上半屏时卡片放到底部",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AutoTranslate.CardPosition.entries.forEach { pos ->
+                            FilterChip(
+                                selected = cardPosition == pos,
+                                onClick = {
+                                    cardPosition = pos
+                                    AutoTranslate.setCardPosition(context, pos)
+                                },
+                                label = { Text(pos.label) }
+                            )
+                        }
+                    }
+                }
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 

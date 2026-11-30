@@ -2,7 +2,12 @@ package com.translate.app.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
+import androidx.core.content.ContextCompat
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
@@ -70,8 +75,32 @@ class TranslateAccessibilityService : AccessibilityService() {
         }
         serviceInfo = config
         instance = this
+        registerScreenOffReceiver()
         // 无障碍服务接管悬浮球（开机、被杀后重新绑定时都会走到这里，悬浮球自动恢复）
         BubbleManager.ensureRunning(this)
+    }
+
+    private var screenOffReceiver: BroadcastReceiver? = null
+
+    /** 熄屏时关闭自动翻译卡片（无障碍悬浮窗会盖在锁屏上） */
+    private fun registerScreenOffReceiver() {
+        if (screenOffReceiver != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                cancelPending()
+                pendingToolbar?.let { handler.removeCallbacks(it) }
+                pendingToolbar = null
+                dismissOverlay()
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this, r, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenOffReceiver = r
+        } catch (e: Exception) {
+            Log.w(TAG, "注册熄屏监听失败", e)
+        }
     }
 
     /** 显示悬浮球（由 [BubbleManager] 调用），成功返回 true */
@@ -126,6 +155,8 @@ class TranslateAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        screenOffReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
+        screenOffReceiver = null
         cancelPending()
         pendingToolbar?.let { handler.removeCallbacks(it) }
         clipboardReader.release()
@@ -159,7 +190,12 @@ class TranslateAccessibilityService : AccessibilityService() {
         val source = event.source
         // 输入框里选中文字多半是在编辑（剪切、删除），不打扰
         if (source?.isEditable == true) return
-        val atBottom = source?.let { selectionInUpperHalf(it, event) } ?: false
+        val atBottom = AutoTranslate.cardAtBottom(
+            this,
+            if (AutoTranslate.cardPosition(this) == AutoTranslate.CardPosition.AUTO)
+                source?.let { selectionInUpperHalf(it, event) }
+            else null
+        )
         val pkg = event.packageName
 
         // 拖动选区手柄时会连续触发事件，等选区稳定后再弹出
@@ -218,7 +254,9 @@ class TranslateAccessibilityService : AccessibilityService() {
         handledToolbarKey = toolbar.key
         if (!clickNodeOrAncestor(toolbar.copy)) return
         toolbarCopyInProgress = true
-        val atBottom = toolbar.bounds.exactCenterY() < resources.displayMetrics.heightPixels / 2f
+        val atBottom = AutoTranslate.cardAtBottom(
+            this, toolbar.bounds.exactCenterY() < resources.displayMetrics.heightPixels / 2f
+        )
         handler.postDelayed({
             clipboardReader.readWithFocus { text ->
                 toolbarCopyInProgress = false

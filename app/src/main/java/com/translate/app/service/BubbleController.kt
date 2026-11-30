@@ -1,6 +1,11 @@
 package com.translate.app.service
 
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -15,6 +20,7 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.Toast
 import com.translate.app.ProcessTextActivity
+import com.translate.app.data.settings.AutoTranslate
 import com.translate.app.data.settings.BubblePrefs
 import com.translate.app.ui.overlay.OverlayTranslationWindow
 
@@ -48,7 +54,11 @@ class BubbleController(
     private var initialY = 0
     private var isDragging = false
 
-    val isShowing: Boolean get() = bubbleView != null
+    /** 是否处于「应当显示」状态（熄屏 / 锁屏时会暂时隐藏，但仍算显示中） */
+    private var wanted = false
+    private var screenReceiver: BroadcastReceiver? = null
+
+    val isShowing: Boolean get() = wanted
 
     private val bubbleWindowType: Int
         get() = when {
@@ -62,8 +72,18 @@ class BubbleController(
     //  悬浮球 UI
     // ========================================================================
 
-    /** 显示悬浮球；失败返回 false */
+    /**
+     * 显示悬浮球；失败返回 false。
+     * 熄屏 / 锁屏时不显示（无障碍悬浮窗会盖在锁屏上），解锁后自动出现。
+     */
     fun show(): Boolean {
+        wanted = true
+        registerScreenReceiver()
+        if (isScreenOffOrLocked()) return true
+        return addBubbleView()
+    }
+
+    private fun addBubbleView(): Boolean {
         if (bubbleView != null) return true
 
         val sizePx = dpToPx(40f)
@@ -108,12 +128,19 @@ class BubbleController(
         } catch (e: Exception) {
             Log.w(TAG, "显示悬浮球失败", e)
             bubbleView = null
+            wanted = false
             false
         }
     }
 
     /** 移除悬浮球和翻译卡片 */
     fun hide() {
+        wanted = false
+        unregisterScreenReceiver()
+        removeViews()
+    }
+
+    private fun removeViews() {
         handler.removeCallbacksAndMessages(null)
         clipboard.release()
         overlayWindow?.dismiss()
@@ -123,6 +150,47 @@ class BubbleController(
         }
         bubbleView = null
         isTranslating = false
+    }
+
+    // ========================================================================
+    //  熄屏 / 锁屏时隐藏
+    // ========================================================================
+
+    private fun registerScreenReceiver() {
+        if (screenReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> removeViews()
+                    // 解锁完成
+                    Intent.ACTION_USER_PRESENT -> if (wanted) addBubbleView()
+                    // 亮屏：没有锁屏密码 / 已解锁时直接显示，否则等 USER_PRESENT
+                    Intent.ACTION_SCREEN_ON -> if (wanted && !isScreenOffOrLocked()) addBubbleView()
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        try {
+            ContextCompat.registerReceiver(host, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "注册屏幕状态监听失败", e)
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        screenReceiver?.let { r -> try { host.unregisterReceiver(r) } catch (_: Exception) {} }
+        screenReceiver = null
+    }
+
+    private fun isScreenOffOrLocked(): Boolean {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        return !pm.isInteractive || km.isKeyguardLocked
     }
 
     // ========================================================================
@@ -212,7 +280,7 @@ class BubbleController(
         val window = overlayWindow
             ?: OverlayTranslationWindow(host, accessibilityOverlay).also { overlayWindow = it }
         try {
-            window.show(text)
+            window.show(text, AutoTranslate.cardAtBottom(appContext, null))
         } catch (e: Exception) {
             Log.w(TAG, "悬浮窗显示失败，降级为 Activity", e)
             try {
