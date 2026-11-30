@@ -1,6 +1,5 @@
 package com.translate.app.service
 
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
@@ -8,7 +7,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -40,8 +38,7 @@ class BubbleController(
 
     private var bubbleView: ImageView? = null
     private var overlayWindow: OverlayTranslationWindow? = null
-    private var clipboardProbe: View? = null
-    private var probeWindowManager: WindowManager? = null
+    private val clipboard = ClipboardReader(host, accessibilityOverlay)
     private var isTranslating = false
 
     // 拖动状态
@@ -118,7 +115,7 @@ class BubbleController(
     /** 移除悬浮球和翻译卡片 */
     fun hide() {
         handler.removeCallbacksAndMessages(null)
-        removeClipboardProbe()
+        clipboard.release()
         overlayWindow?.dismiss()
         overlayWindow = null
         bubbleView?.let { v ->
@@ -250,111 +247,16 @@ class BubbleController(
         } catch (_: Exception) { /* 忽略 */ }
 
         if (TranslateAccessibilityService.copySelectionViaToolbar()) {
-            handler.postDelayed({ readClipboardWithFocus(callback) }, COPY_SETTLE_MS)
+            handler.postDelayed({ clipboard.readWithFocus(callback) }, COPY_SETTLE_MS)
             return
         }
 
-        val direct = readClipboard()
-        if (!direct.isNullOrBlank()) {
-            callback(direct)
-            return
-        }
-        readClipboardWithFocus(callback)
-    }
-
-    /** 读取剪贴板纯文本 — 遍历所有 clip 项拼接（链接会将文字拆成多项） */
-    private fun readClipboard(): String? {
-        return try {
-            val clip = (appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                .primaryClip ?: return null
-            val sb = StringBuilder()
-            for (i in 0 until clip.itemCount) {
-                clip.getItemAt(i).coerceToText(appContext)?.let { sb.append(it) }
-            }
-            sb.toString().trim().takeIf { it.isNotBlank() }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    /**
-     * Android 10+ 后台读剪贴板：添加一个 1px、可获得焦点的透明窗口，
-     * 在 onWindowFocusChanged(true) 时读剪贴板，读完立即移除。超时也兜底读一次。
-     *
-     * 有悬浮窗权限时用普通悬浮窗（已在真机验证可行）；否则用无障碍悬浮窗。
-     */
-    private fun readClipboardWithFocus(callback: (String?) -> Unit) {
-        removeClipboardProbe()
-
-        val useAppOverlay = !accessibilityOverlay || canDrawOverlays()
-        val wm = if (useAppOverlay && accessibilityOverlay)
-            appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        else windowManager
-        val type = if (useAppOverlay) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        } else WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-
-        var finished = false
-        lateinit var probe: View
-        lateinit var timeout: Runnable
-
-        fun finish() {
-            if (finished) return
-            finished = true
-            handler.removeCallbacks(timeout)
-            val text = readClipboard()   // 先读（此时仍持有焦点），再移除窗口
-            if (clipboardProbe === probe) removeClipboardProbe()
-            callback(text)
-        }
-        timeout = Runnable { finish() }
-
-        probe = object : View(appContext) {
-            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-                super.onWindowFocusChanged(hasWindowFocus)
-                if (hasWindowFocus) post { finish() }
-            }
-        }
-
-        val params = WindowManager.LayoutParams(
-            1, 1, type,
-            // 注意：不能有 FLAG_NOT_FOCUSABLE，否则拿不到焦点
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSPARENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-        }
-
-        try {
-            wm.addView(probe, params)
-            clipboardProbe = probe
-            probeWindowManager = wm
-            handler.postDelayed(timeout, 800)
-        } catch (e: Exception) {
-            Log.w(TAG, "添加剪贴板焦点窗口失败", e)
-            finished = true
-            callback(readClipboard())
-        }
-    }
-
-    private fun removeClipboardProbe() {
-        clipboardProbe?.let { v ->
-            try { (probeWindowManager ?: windowManager).removeView(v) } catch (_: Exception) {}
-        }
-        clipboardProbe = null
-        probeWindowManager = null
+        clipboard.read(callback)
     }
 
     // ========================================================================
     //  工具方法
     // ========================================================================
-
-    private fun canDrawOverlays(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(appContext)
 
     private fun toast(msg: String) {
         try { Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show() } catch (_: Exception) {}

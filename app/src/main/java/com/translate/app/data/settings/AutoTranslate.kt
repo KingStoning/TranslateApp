@@ -19,6 +19,20 @@ object AutoTranslate {
             .edit().putBoolean(KEY_ENABLED, enabled).apply()
     }
 
+    private const val KEY_WEB = "auto_translate_web"
+
+    /**
+     * 浏览器 / 网页等不报告选中文字的应用：检测到选中工具栏后自动点「复制」取词（默认开启）。
+     * 副作用：选中内容会进剪贴板；部分浏览器复制后会取消选中。
+     */
+    fun isWebEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WEB, true)
+
+    fun setWebEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_WEB, enabled).apply()
+    }
+
     /** 选中内容最长多少字符时自动弹出（太长多半是误选整段） */
     const val MAX_LENGTH = 2000
 

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Key
@@ -88,6 +89,7 @@ private fun SettingsScreen(
         mutableStateOf(prefs.getBoolean("bubble_enabled", false))
     }
     var autoTranslateEnabled by remember { mutableStateOf(AutoTranslate.isEnabled(context)) }
+    var autoTranslateWebEnabled by remember { mutableStateOf(AutoTranslate.isWebEnabled(context)) }
     var accessibilityOn by remember { mutableStateOf(isAccessibilityServiceOn(context)) }
     var autoEnablePermission by remember { mutableStateOf(AccessibilityEnabler.hasPermission(context)) }
     var autoKeepOn by remember { mutableStateOf(AccessibilityEnabler.isAutoEnableOn(context)) }
@@ -318,6 +320,20 @@ private fun SettingsScreen(
                 onCheckedChange = { enabled ->
                     autoTranslateEnabled = enabled
                     AutoTranslate.setEnabled(context, enabled)
+                }
+            )
+
+            // 网页 / 浏览器也自动翻译（自动点「复制」取词）
+            SettingsSwitchItem(
+                icon = Icons.Default.Public,
+                title = "网页 / 浏览器中也自动翻译",
+                summary = "浏览器等不报告选中的文字：选中后复制菜单出现约 0.8 秒，App 自动点「复制」取词再翻译。" +
+                        "选中内容会进入剪贴板，部分浏览器复制后会取消选中（想扩大选区请在 0.8 秒内拖动）",
+                checked = autoTranslateWebEnabled,
+                enabled = autoTranslateEnabled,
+                onCheckedChange = { enabled ->
+                    autoTranslateWebEnabled = enabled
+                    AutoTranslate.setWebEnabled(context, enabled)
                 }
             )
 

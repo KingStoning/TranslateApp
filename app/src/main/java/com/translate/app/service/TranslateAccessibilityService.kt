@@ -32,8 +32,8 @@ import com.translate.app.ui.overlay.OverlayTranslationWindow
  * 用户需要先在 系统设置 → 无障碍 → 已安装的应用 → 划词翻译 中开启此服务
  * （或用 ADB 授权后由 [AccessibilityEnabler] 自动开启）。
  *
- * 局限：依赖应用发出的无障碍选中事件。原生文本控件都会发；
- * 部分自绘界面 / 网页内容不发，这时仍可用「复制 + 悬浮球」或系统菜单里的「翻译」。
+ * 浏览器 / 网页等不发选中事件的应用：检测到「选中工具栏」（复制 / 全选 / 朗读…）出现并停留
+ * [TOOLBAR_DELAY_MS] 后，自动点击「复制」取词，再弹出翻译（[checkToolbarAndTranslate]）。
  */
 class TranslateAccessibilityService : AccessibilityService() {
 
@@ -47,6 +47,13 @@ class TranslateAccessibilityService : AccessibilityService() {
     /** 已自动弹出过的选中内容；选区清空后重置，避免同一选区反复弹出 */
     private var lastAutoText: String? = null
 
+    // 网页自动取词状态
+    private val clipboardReader by lazy { ClipboardReader(this, accessibilityOverlay = true) }
+    private var pendingToolbar: Runnable? = null
+    private var toolbarCopyInProgress = false
+    /** 已经自动点过「复制」的工具栏（应用 + 位置），它消失前不再点，防止循环 */
+    private var handledToolbarKey: String? = null
+
     /** 弹出卡片时所在的应用；切换到别的应用时自动关闭卡片 */
     private var overlayPackage: CharSequence? = null
 
@@ -55,7 +62,8 @@ class TranslateAccessibilityService : AccessibilityService() {
         val config = AccessibilityServiceInfo().apply {
             eventTypes = AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED or
                     AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
-                    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOWS_CHANGED
             feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
             flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             notificationTimeout = 100
@@ -102,6 +110,12 @@ class TranslateAccessibilityService : AccessibilityService() {
                     ) {
                         dismissOverlay()
                     }
+                    // 选中工具栏（弹出窗口）出现时也会触发
+                    if (pkg != packageName) scheduleToolbarCheck()
+                }
+                AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                    // 窗口增减（选中工具栏出现 / 消失）
+                    scheduleToolbarCheck()
                 }
             }
         } catch (e: Exception) {
@@ -113,6 +127,8 @@ class TranslateAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         cancelPending()
+        pendingToolbar?.let { handler.removeCallbacks(it) }
+        clipboardReader.release()
         dismissOverlay()
         bubble?.hide()
         bubble = null
@@ -166,6 +182,84 @@ class TranslateAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Log.w(TAG, "显示自动翻译卡片失败", e)
         }
+    }
+
+    // ========================================================================
+    //  网页 / 浏览器：检测选中工具栏，自动点「复制」取词
+    // ========================================================================
+
+    /** 窗口变化后稍等再检查：拖动选区手柄时工具栏会隐藏，计时会重新开始 */
+    private fun scheduleToolbarCheck() {
+        if (!AutoTranslate.isEnabled(this) || !AutoTranslate.isWebEnabled(this)) return
+        pendingToolbar?.let { handler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingToolbar = null
+            checkToolbarAndTranslate()
+        }
+        pendingToolbar = task
+        handler.postDelayed(task, TOOLBAR_DELAY_MS)
+    }
+
+    private fun checkToolbarAndTranslate() {
+        if (toolbarCopyInProgress) return
+        val toolbar = findReadOnlySelectionToolbar()
+        if (toolbar == null) {
+            // 工具栏没了 = 选区结束；下次选中同样的词也会再弹
+            handledToolbarKey = null
+            return
+        }
+        if (toolbar.key == handledToolbarKey) return
+        // 普通应用会发选中事件，已经由 handleAutoTranslate 处理，这里不重复
+        if (lastSelectedText != null &&
+            System.currentTimeMillis() - lastSelectedAt < 1500 &&
+            lastSelectedPackage == toolbar.pkg
+        ) return
+
+        handledToolbarKey = toolbar.key
+        if (!clickNodeOrAncestor(toolbar.copy)) return
+        toolbarCopyInProgress = true
+        val atBottom = toolbar.bounds.exactCenterY() < resources.displayMetrics.heightPixels / 2f
+        handler.postDelayed({
+            clipboardReader.readWithFocus { text ->
+                toolbarCopyInProgress = false
+                val t = text?.trim()
+                if (t.isNullOrEmpty() || !AutoTranslate.isEnglish(t) || t == lastAutoText) return@readWithFocus
+                lastAutoText = t
+                showOverlay(t, atBottom, toolbar.pkg)
+            }
+        }, COPY_SETTLE_MS)
+    }
+
+    private class SelectionToolbar(
+        val copy: AccessibilityNodeInfo,
+        val bounds: Rect,
+        val pkg: CharSequence?
+    ) {
+        val key = "$pkg@${bounds.flattenToString()}"
+    }
+
+    /** 在屏幕上的小窗口里找「只读文字的选中工具栏」（有复制，没有粘贴 / 剪切） */
+    private fun findReadOnlySelectionToolbar(): SelectionToolbar? {
+        val dm = resources.displayMetrics
+        val screenArea = dm.widthPixels.toLong() * dm.heightPixels
+        val list = try { windows.sortedByDescending { it.layer } } catch (_: Exception) { return null }
+        for (w in list) {
+            if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+            ) continue
+            val bounds = Rect()
+            w.getBoundsInScreen(bounds)
+            val area = bounds.width().toLong() * bounds.height()
+            if (area <= 0 || area * 2 > screenArea) continue
+            val root = w.root ?: continue
+            if (root.packageName == packageName) continue
+            val labels = mutableListOf<String?>()
+            collectLabels(root, labels, budget = intArrayOf(60))
+            if (!CopyButton.isReadOnlySelectionMenu(labels)) continue
+            val copy = findCopyButton(root, requireMenuSiblings = false) ?: continue
+            return SelectionToolbar(copy, bounds, root.packageName)
+        }
+        return null
     }
 
     private fun dismissOverlay() {
@@ -451,6 +545,12 @@ class TranslateAccessibilityService : AccessibilityService() {
 
         /** 选区稳定多久后自动弹出翻译 */
         private const val AUTO_DELAY_MS = 600L
+
+        /** 网页选中工具栏出现后等多久再自动取词（留出时间拖动选区手柄扩大选择） */
+        private const val TOOLBAR_DELAY_MS = 800L
+
+        /** 点击「复制」后等待剪贴板写入的时间 */
+        private const val COPY_SETTLE_MS = 250L
 
         /** 选中文字的缓存有效期：超过后点悬浮球改为读剪贴板，避免一直翻译很久以前选中的内容 */
         private const val SELECTION_TTL_MS = 60_000L
