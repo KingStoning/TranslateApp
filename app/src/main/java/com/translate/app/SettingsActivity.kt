@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
@@ -91,6 +92,7 @@ private fun SettingsScreen(
     }
     var autoTranslateEnabled by remember { mutableStateOf(AutoTranslate.isEnabled(context)) }
     var autoTranslateWebEnabled by remember { mutableStateOf(AutoTranslate.isWebEnabled(context)) }
+    var clearEnglishAfterCopy by remember { mutableStateOf(AutoTranslate.clearEnglishAfterWebCopy(context)) }
     var cardPosition by remember { mutableStateOf(AutoTranslate.cardPosition(context)) }
     var accessibilityOn by remember { mutableStateOf(isAccessibilityServiceOn(context)) }
     var autoEnablePermission by remember { mutableStateOf(AccessibilityEnabler.hasPermission(context)) }
@@ -330,12 +332,27 @@ private fun SettingsScreen(
                 icon = Icons.Default.Public,
                 title = "网页 / 浏览器中也自动翻译",
                 summary = "浏览器等不报告选中的文字：选中后复制菜单出现约 0.8 秒，App 自动点「复制」取词再翻译。" +
-                        "选中内容会进入剪贴板，部分浏览器复制后会取消选中（想扩大选区请在 0.8 秒内拖动）",
+                        "选中位置是中文时不会复制；复制到的不是英文会立即从剪贴板清除。" +
+                        "部分浏览器复制后会取消选中（想扩大选区请在 0.8 秒内拖动）",
                 checked = autoTranslateWebEnabled,
                 enabled = autoTranslateEnabled,
                 onCheckedChange = { enabled ->
                     autoTranslateWebEnabled = enabled
                     AutoTranslate.setWebEnabled(context, enabled)
+                }
+            )
+
+            // 英文取词后也清除剪贴板
+            SettingsSwitchItem(
+                icon = Icons.Default.CleaningServices,
+                title = "英文取词后也清除剪贴板",
+                summary = "开启：网页自动取词翻译完英文后清除剪贴板，剪贴板只保留你自己复制的内容。" +
+                        "关闭（默认）：保留选中的英文，方便直接粘贴",
+                checked = clearEnglishAfterCopy,
+                enabled = autoTranslateEnabled && autoTranslateWebEnabled,
+                onCheckedChange = { enabled ->
+                    clearEnglishAfterCopy = enabled
+                    AutoTranslate.setClearEnglishAfterWebCopy(context, enabled)
                 }
             )
 

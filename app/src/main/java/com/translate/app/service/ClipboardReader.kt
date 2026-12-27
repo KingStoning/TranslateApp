@@ -57,6 +57,52 @@ class ClipboardReader(
         readWithFocus(callback)
     }
 
+    /**
+     * 读取「刚刚复制进来」的内容（用于自动点「复制」之后）。
+     *
+     * @param since 点击「复制」的时间（System.currentTimeMillis）。剪贴板内容早于这个时间写入，
+     *   说明复制没有成功、剪贴板里还是用户自己之前复制的东西：此时返回 null，且绝不清除。
+     *   （Android 8 以下拿不到写入时间，按新内容处理，但不清除。）
+     * @param clearIf 读到新内容后，是否立即清除剪贴板（在仍持有焦点时执行）
+     */
+    fun readFreshWithFocus(since: Long, clearIf: (String?) -> Boolean, callback: (String?) -> Unit) {
+        readWithFocus { text ->
+            val setAt = clipTimestamp()
+            val fresh = setAt == null || setAt >= since - CLOCK_SLACK_MS
+            if (!fresh) {
+                callback(null)
+                return@readWithFocus
+            }
+            if (setAt != null && clearIf(text)) clear()
+            callback(text)
+        }
+    }
+
+    /** 剪贴板当前内容的写入时间；拿不到时返回 null */
+    private fun clipTimestamp(): Long? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        return try {
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.primaryClipDescription?.timestamp?.takeIf { it > 0 }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 清除剪贴板 */
+    fun clear() {
+        try {
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                cm.clearPrimaryClip()
+            } else {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "清除剪贴板失败", e)
+        }
+    }
+
     /** 临时获取焦点后读取（剪贴板刚被别的应用改过时，直接读可能拿到旧内容，用这个） */
     fun readWithFocus(callback: (String?) -> Unit) {
         release()
@@ -79,8 +125,11 @@ class ClipboardReader(
             finished = true
             handler.removeCallbacks(timeout)
             val text = readNow()   // 先读（此时仍持有焦点），再移除窗口
-            if (probe === view) release()
-            callback(text)
+            try {
+                callback(text)     // 回调里的清除也在持有焦点时执行
+            } finally {
+                if (probe === view) release()
+            }
         }
         timeout = Runnable { finish() }
 
@@ -124,5 +173,7 @@ class ClipboardReader(
 
     companion object {
         private const val TAG = "ClipboardReader"
+        /** 时间比较的容差 */
+        private const val CLOCK_SLACK_MS = 300L
     }
 }

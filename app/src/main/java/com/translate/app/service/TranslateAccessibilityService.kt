@@ -252,20 +252,86 @@ class TranslateAccessibilityService : AccessibilityService() {
         ) return
 
         handledToolbarKey = toolbar.key
+
+        // 先看选中位置附近的文字：中文为主就不点「复制」，剪贴板完全不动
+        val nearby = textNearToolbar(toolbar)
+        if (nearby != null && AutoTranslate.isMostlyCjk(nearby)) {
+            Log.d(TAG, "选中位置附近是中文，不自动复制")
+            return
+        }
+
+        val clickedAt = System.currentTimeMillis()
         if (!clickNodeOrAncestor(toolbar.copy)) return
         toolbarCopyInProgress = true
         val atBottom = AutoTranslate.cardAtBottom(
             this, toolbar.bounds.exactCenterY() < resources.displayMetrics.heightPixels / 2f
         )
+        val clearEnglish = AutoTranslate.clearEnglishAfterWebCopy(this)
         handler.postDelayed({
-            clipboardReader.readWithFocus { text ->
+            clipboardReader.readFreshWithFocus(
+                since = clickedAt,
+                // 刚复制进来的内容不是英文（不会翻译）→ 清掉，不占剪贴板；英文按设置决定
+                clearIf = { t -> t.isNullOrBlank() || !AutoTranslate.isEnglish(t) || clearEnglish }
+            ) { text ->
                 toolbarCopyInProgress = false
                 val t = text?.trim()
-                if (t.isNullOrEmpty() || !AutoTranslate.isEnglish(t) || t == lastAutoText) return@readWithFocus
+                if (t.isNullOrEmpty() || !AutoTranslate.isEnglish(t) || t == lastAutoText) return@readFreshWithFocus
                 lastAutoText = t
                 showOverlay(t, atBottom, toolbar.pkg)
             }
         }, COPY_SETTLE_MS)
+    }
+
+    /**
+     * 读取选中工具栏紧挨着的那一行文字（工具栏总是贴在选中内容的上方或下方）。
+     * 浏览器不报告选中了哪些字，但页面文字和位置是能读到的，用它来判断选中的大概是中文还是英文。
+     * 读不到时返回 null（按英文处理，复制后再判断）。
+     */
+    private fun textNearToolbar(toolbar: SelectionToolbar): String? {
+        val dm = resources.displayMetrics
+        val screenArea = dm.widthPixels.toLong() * dm.heightPixels
+        val main = try {
+            windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .mapNotNull { w ->
+                    val b = Rect().also { w.getBoundsInScreen(it) }
+                    val root = w.root
+                    if (root != null && root.packageName == toolbar.pkg &&
+                        b.width().toLong() * b.height() * 2 > screenArea
+                    ) root else null
+                }
+                .firstOrNull()
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val t = toolbar.bounds
+        val cx = t.centerX()
+        val d1 = (16 * dm.density).toInt()
+        val d2 = (40 * dm.density).toInt()
+        // 工具栏下方 / 上方各取两个点，找包含这些点的最小文字节点
+        val probes = listOf(cx to t.bottom + d1, cx to t.top - d1, cx to t.bottom + d2, cx to t.top - d2)
+
+        var best: String? = null
+        var bestArea = Long.MAX_VALUE
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(main) }
+        var visited = 0
+        val r = Rect()
+        while (queue.isNotEmpty() && visited < 3000) {
+            val node = queue.removeFirst()
+            visited++
+            node.getBoundsInScreen(r)
+            if (r.isEmpty) continue
+            val text = node.text?.toString()
+            if (!text.isNullOrBlank() && probes.any { (x, y) -> r.contains(x, y) }) {
+                val area = r.width().toLong() * r.height()
+                if (area < bestArea) {
+                    best = text
+                    bestArea = area
+                }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+        }
+        return best
     }
 
     private class SelectionToolbar(

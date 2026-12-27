@@ -65,6 +65,34 @@ object AutoTranslate {
             CardPosition.AUTO -> selectionInUpperHalf == true
         }
 
+    private const val KEY_CLEAR_ENGLISH = "clear_clipboard_after_web_copy"
+
+    /** 网页自动取词翻译英文后，也清除剪贴板（默认关：保留，方便粘贴）。非英文一律清除。 */
+    fun clearEnglishAfterWebCopy(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CLEAR_ENGLISH, false)
+
+    fun setClearEnglishAfterWebCopy(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_CLEAR_ENGLISH, enabled).apply()
+    }
+
+    /**
+     * 文字是否以中日韩文字为主（汉字 / 假名 / 谚文 数量不少于英文字母）。
+     * 用于在自动点「复制」之前判断选中位置附近的文字，中文为主就不复制。
+     */
+    fun isMostlyCjk(text: String): Boolean {
+        var cjk = 0
+        var latin = 0
+        for (c in text) {
+            when {
+                c in 'a'..'z' || c in 'A'..'Z' -> latin++
+                c in '\u4e00'..'\u9fff' || c in '\u3400'..'\u4dbf' ||
+                        c in '\u3040'..'\u30ff' || c in '\uac00'..'\ud7af' -> cjk++
+            }
+        }
+        return cjk > 0 && cjk >= latin
+    }
+
     /** 选中内容最长多少字符时自动弹出（太长多半是误选整段） */
     const val MAX_LENGTH = 2000
 
