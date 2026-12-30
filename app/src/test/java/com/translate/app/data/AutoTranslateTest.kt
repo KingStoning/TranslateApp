@@ -38,4 +38,15 @@ class AutoTranslateTest {
             "x".repeat(AutoTranslate.MAX_LENGTH + 1)
         ).forEach { assertFalse(it, AutoTranslate.isEnglish(it)) }
     }
+
+    @Test
+    fun detectsMostlyChineseContext() {
+        assertTrue(AutoTranslate.isMostlyCjk("今天天气很好，我们去公园散步吧。"))
+        assertTrue(AutoTranslate.isMostlyCjk("这个 API 的返回值需要处理一下"))       // 中文为主，夹英文
+        assertTrue(AutoTranslate.isMostlyCjk("こんにちは世界"))
+        assertFalse(AutoTranslate.isMostlyCjk("Elsewhere, graphic designer Jamie Reid’s combination"))
+        assertFalse(AutoTranslate.isMostlyCjk("The word 苹果 means apple in Chinese"))  // 英文为主
+        assertFalse(AutoTranslate.isMostlyCjk("2026-12-27 12:00"))                     // 没有文字
+        assertFalse(AutoTranslate.isMostlyCjk(""))
+    }
 }

@@ -20,6 +20,13 @@ import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.*
@@ -31,8 +38,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.translate.app.data.CredentialManager
 import com.translate.app.data.settings.AutoTranslate
+import com.translate.app.service.AccessibilityEnabler
+import com.translate.app.service.BubbleManager
 import com.translate.app.service.TranslateAccessibilityService
-import com.translate.app.service.FloatingBubbleService
 import com.translate.app.ui.theme.TranslateAppTheme
 
 class SettingsActivity : ComponentActivity() {
@@ -83,7 +91,13 @@ private fun SettingsScreen(
         mutableStateOf(prefs.getBoolean("bubble_enabled", false))
     }
     var autoTranslateEnabled by remember { mutableStateOf(AutoTranslate.isEnabled(context)) }
+    var autoTranslateWebEnabled by remember { mutableStateOf(AutoTranslate.isWebEnabled(context)) }
+    var clearEnglishAfterCopy by remember { mutableStateOf(AutoTranslate.clearEnglishAfterWebCopy(context)) }
+    var cardPosition by remember { mutableStateOf(AutoTranslate.cardPosition(context)) }
     var accessibilityOn by remember { mutableStateOf(isAccessibilityServiceOn(context)) }
+    var autoEnablePermission by remember { mutableStateOf(AccessibilityEnabler.hasPermission(context)) }
+    var autoKeepOn by remember { mutableStateOf(AccessibilityEnabler.isAutoEnableOn(context)) }
+    var ignoringBattery by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var overlayPermissionGranted by remember {
         mutableStateOf(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -103,6 +117,8 @@ private fun SettingsScreen(
                 overlayPermissionGranted = granted
             }
             accessibilityOn = isAccessibilityServiceOn(context)
+            autoEnablePermission = AccessibilityEnabler.hasPermission(context)
+            ignoringBattery = isIgnoringBatteryOptimizations(context)
         }
     }
 
@@ -255,17 +271,16 @@ private fun SettingsScreen(
             SettingsSwitchItem(
                 icon = Icons.Default.TouchApp,
                 title = "显示悬浮球",
-                summary = "在屏幕上显示可拖动的翻译悬浮球",
+                summary = when {
+                    accessibilityOn -> "由无障碍服务显示：常驻、被清理后自动恢复，无常驻通知"
+                    overlayPermissionGranted -> "开启无障碍服务后悬浮球会更稳定（不会随 App 被清理而消失）"
+                    else -> "需要悬浮窗权限或无障碍服务"
+                },
                 checked = bubbleEnabled,
-                enabled = overlayPermissionGranted,
+                enabled = overlayPermissionGranted || accessibilityOn,
                 onCheckedChange = { enabled ->
                     bubbleEnabled = enabled
-                    prefs.edit().putBoolean("bubble_enabled", enabled).apply()
-                    if (enabled) {
-                        FloatingBubbleService.start(context)
-                    } else {
-                        FloatingBubbleService.stop(context)
-                    }
+                    BubbleManager.setEnabled(context, enabled)
                 }
             )
 
@@ -310,6 +325,110 @@ private fun SettingsScreen(
                     autoTranslateEnabled = enabled
                     AutoTranslate.setEnabled(context, enabled)
                 }
+            )
+
+            // 网页 / 浏览器也自动翻译（自动点「复制」取词）
+            SettingsSwitchItem(
+                icon = Icons.Default.Public,
+                title = "网页 / 浏览器中也自动翻译",
+                summary = "浏览器等不报告选中的文字：选中后复制菜单出现约 0.8 秒，App 自动点「复制」取词再翻译。" +
+                        "选中位置是中文时不会复制；复制到的不是英文会立即从剪贴板清除。" +
+                        "部分浏览器复制后会取消选中（想扩大选区请在 0.8 秒内拖动）",
+                checked = autoTranslateWebEnabled,
+                enabled = autoTranslateEnabled,
+                onCheckedChange = { enabled ->
+                    autoTranslateWebEnabled = enabled
+                    AutoTranslate.setWebEnabled(context, enabled)
+                }
+            )
+
+            // 英文取词后也清除剪贴板
+            SettingsSwitchItem(
+                icon = Icons.Default.CleaningServices,
+                title = "英文取词后也清除剪贴板",
+                summary = "开启：网页自动取词翻译完英文后清除剪贴板，剪贴板只保留你自己复制的内容。" +
+                        "关闭（默认）：保留选中的英文，方便直接粘贴",
+                checked = clearEnglishAfterCopy,
+                enabled = autoTranslateEnabled && autoTranslateWebEnabled,
+                onCheckedChange = { enabled ->
+                    clearEnglishAfterCopy = enabled
+                    AutoTranslate.setClearEnglishAfterWebCopy(context, enabled)
+                }
+            )
+
+            // 翻译卡片位置
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.VerticalAlignTop,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("翻译卡片位置", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "自动避让：选中的文字在上半屏时卡片放到底部",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AutoTranslate.CardPosition.entries.forEach { pos ->
+                            FilterChip(
+                                selected = cardPosition == pos,
+                                onClick = {
+                                    cardPosition = pos
+                                    AutoTranslate.setCardPosition(context, pos)
+                                },
+                                label = { Text(pos.label) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            // 自动开启无障碍（需要 ADB 授权一次）
+            AutoEnableAccessibilityItem(
+                granted = autoEnablePermission,
+                keepOn = autoKeepOn,
+                command = AccessibilityEnabler.adbCommand(context),
+                onCopy = { copyText(context, it) },
+                onKeepOnChange = { on ->
+                    autoKeepOn = on
+                    AccessibilityEnabler.setAutoEnable(context, on)
+                    if (on) AccessibilityEnabler.ensureEnabled(context)
+                },
+                onEnableNow = {
+                    AccessibilityEnabler.ensureEnabled(context, restartIfStuck = true, force = true)
+                    accessibilityOn = isAccessibilityServiceOn(context)
+                }
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            // 防止被系统清理
+            SettingsClickItem(
+                icon = Icons.Default.BatteryChargingFull,
+                title = "关闭电池优化",
+                summary = if (ignoringBattery) "已关闭 ✓（系统不会因省电而停止悬浮球）"
+                          else "未关闭 — 点击允许后台运行，减少悬浮球 / 无障碍被系统停止",
+                onClick = {
+                    if (!ignoringBattery) requestIgnoreBatteryOptimizations(context)
+                }
+            )
+            SettingsClickItem(
+                icon = Icons.Default.Settings,
+                title = "自启动与后台运行",
+                summary = "一加 / OPPO：应用信息 → 耗电管理 → 允许后台行为、允许自启动；" +
+                        "并在最近任务里下拉卡片「锁定」本应用，避免一键清理时被强行停止",
+                onClick = { openAppDetails(context) }
             )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
@@ -471,4 +590,135 @@ private fun isAccessibilityServiceOn(context: Context): Boolean {
     return enabled.split(':').any {
         android.content.ComponentName.unflattenFromString(it) == component
     }
+}
+
+/**
+ * 「自动开启无障碍」：安卓不允许 App 自己打开无障碍服务，
+ * 需要用电脑执行一次 ADB 命令授予 WRITE_SECURE_SETTINGS 权限。
+ */
+@Composable
+private fun AutoEnableAccessibilityItem(
+    granted: Boolean,
+    keepOn: Boolean,
+    command: String,
+    onCopy: (String) -> Unit,
+    onKeepOnChange: (Boolean) -> Unit,
+    onEnableNow: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Icon(
+            Icons.Default.Terminal,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(24.dp)
+        )
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text("自动开启无障碍", style = MaterialTheme.typography.titleMedium)
+            if (granted) {
+                Text(
+                    "已授权 ✓ 开机、更新、被系统关闭后 App 再次启动时，都会自动把无障碍服务开回来。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "自动保持开启",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(checked = keepOn, onCheckedChange = onKeepOnChange)
+                }
+                if (!keepOn) {
+                    Text(
+                        "已关闭：手动关掉无障碍后不会被自动打开。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                TextButton(onClick = onEnableNow, contentPadding = PaddingValues(0.dp)) {
+                    Text("立即开启 / 重新开启")
+                }
+            } else {
+                Text(
+                    "安卓不允许 App 自己打开无障碍。用电脑授权一次后即可自动开启（只需做一次，卸载后需重做）：\n" +
+                            "1. 手机开启「开发者选项 → USB 调试」并连接电脑\n" +
+                            "2. 在电脑上执行下面的命令",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .fillMaxWidth()
+                        .clickable { onCopy(command) }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(8.dp)
+                    ) {
+                        Text(
+                            command,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = "复制命令",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Text(
+                    "不想用电脑：也可以在 系统设置 → 无障碍 中手动开启（开关是灰色时：应用信息 → 右上角 ⋮ → 允许受限制的设置）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun copyText(context: Context, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    cm.setPrimaryClip(android.content.ClipData.newPlainText("adb", text))
+    android.widget.Toast.makeText(context, "已复制命令", android.widget.Toast.LENGTH_SHORT).show()
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+@android.annotation.SuppressLint("BatteryLife")
+private fun requestIgnoreBatteryOptimizations(context: Context) {
+    try {
+        context.startActivity(
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+        )
+    } catch (_: Exception) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Exception) {
+            openAppDetails(context)
+        }
+    }
+}
+
+private fun openAppDetails(context: Context) {
+    try {
+        context.startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        )
+    } catch (_: Exception) { }
 }

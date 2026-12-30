@@ -2,7 +2,12 @@ package com.translate.app.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
+import androidx.core.content.ContextCompat
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
@@ -26,19 +31,33 @@ import com.translate.app.ui.overlay.OverlayTranslationWindow
  * 3. 浏览器等不发选中事件的应用：点击悬浮球时，自动点击选中文字工具栏里的「复制」
  *    （[clickCopyInSelectionToolbar]），悬浮球再读剪贴板翻译 —— 同样省掉手动复制。
  *
- * 用户需要先在 系统设置 → 无障碍 → 已安装的应用 → 划词翻译 中开启此服务。
+ * 4. 显示悬浮球（[BubbleController]）：无障碍服务由系统保活、被杀后自动重新绑定，
+ *    所以由它显示的悬浮球会一直都在，不需要悬浮窗权限，也没有常驻通知。
  *
- * 局限：依赖应用发出的无障碍选中事件。原生文本控件都会发；
- * 部分自绘界面 / 网页内容不发，这时仍可用「复制 + 悬浮球」或系统菜单里的「翻译」。
+ * 用户需要先在 系统设置 → 无障碍 → 已安装的应用 → 划词翻译 中开启此服务
+ * （或用 ADB 授权后由 [AccessibilityEnabler] 自动开启）。
+ *
+ * 浏览器 / 网页等不发选中事件的应用：检测到「选中工具栏」（复制 / 全选 / 朗读…）出现并停留
+ * [TOOLBAR_DELAY_MS] 后，自动点击「复制」取词，再弹出翻译（[checkToolbarAndTranslate]）。
  */
 class TranslateAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var overlay: OverlayTranslationWindow? = null
+    private var bubble: BubbleController? = null
+
+    val isBubbleShowing: Boolean get() = bubble?.isShowing == true
     private var pendingAuto: Runnable? = null
 
     /** 已自动弹出过的选中内容；选区清空后重置，避免同一选区反复弹出 */
     private var lastAutoText: String? = null
+
+    // 网页自动取词状态
+    private val clipboardReader by lazy { ClipboardReader(this, accessibilityOverlay = true) }
+    private var pendingToolbar: Runnable? = null
+    private var toolbarCopyInProgress = false
+    /** 已经自动点过「复制」的工具栏（应用 + 位置），它消失前不再点，防止循环 */
+    private var handledToolbarKey: String? = null
 
     /** 弹出卡片时所在的应用；切换到别的应用时自动关闭卡片 */
     private var overlayPackage: CharSequence? = null
@@ -48,13 +67,50 @@ class TranslateAccessibilityService : AccessibilityService() {
         val config = AccessibilityServiceInfo().apply {
             eventTypes = AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED or
                     AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
-                    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOWS_CHANGED
             feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
             flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             notificationTimeout = 100
         }
         serviceInfo = config
         instance = this
+        registerScreenOffReceiver()
+        // 无障碍服务接管悬浮球（开机、被杀后重新绑定时都会走到这里，悬浮球自动恢复）
+        BubbleManager.ensureRunning(this)
+    }
+
+    private var screenOffReceiver: BroadcastReceiver? = null
+
+    /** 熄屏时关闭自动翻译卡片（无障碍悬浮窗会盖在锁屏上） */
+    private fun registerScreenOffReceiver() {
+        if (screenOffReceiver != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                cancelPending()
+                pendingToolbar?.let { handler.removeCallbacks(it) }
+                pendingToolbar = null
+                dismissOverlay()
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this, r, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenOffReceiver = r
+        } catch (e: Exception) {
+            Log.w(TAG, "注册熄屏监听失败", e)
+        }
+    }
+
+    /** 显示悬浮球（由 [BubbleManager] 调用），成功返回 true */
+    fun showBubble(): Boolean {
+        val b = bubble ?: BubbleController(this, accessibilityOverlay = true).also { bubble = it }
+        return b.show()
+    }
+
+    fun hideBubble() {
+        bubble?.hide()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -83,6 +139,12 @@ class TranslateAccessibilityService : AccessibilityService() {
                     ) {
                         dismissOverlay()
                     }
+                    // 选中工具栏（弹出窗口）出现时也会触发
+                    if (pkg != packageName) scheduleToolbarCheck()
+                }
+                AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                    // 窗口增减（选中工具栏出现 / 消失）
+                    scheduleToolbarCheck()
                 }
             }
         } catch (e: Exception) {
@@ -93,9 +155,17 @@ class TranslateAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        screenOffReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
+        screenOffReceiver = null
         cancelPending()
+        pendingToolbar?.let { handler.removeCallbacks(it) }
+        clipboardReader.release()
         dismissOverlay()
+        bubble?.hide()
+        bubble = null
         if (instance === this) instance = null
+        // 无障碍被关闭：尝试交给前台服务继续显示悬浮球（有悬浮窗权限时）
+        BubbleManager.ensureRunning(applicationContext)
         super.onDestroy()
     }
 
@@ -120,7 +190,12 @@ class TranslateAccessibilityService : AccessibilityService() {
         val source = event.source
         // 输入框里选中文字多半是在编辑（剪切、删除），不打扰
         if (source?.isEditable == true) return
-        val atBottom = source?.let { selectionInUpperHalf(it, event) } ?: false
+        val atBottom = AutoTranslate.cardAtBottom(
+            this,
+            if (AutoTranslate.cardPosition(this) == AutoTranslate.CardPosition.AUTO)
+                source?.let { selectionInUpperHalf(it, event) }
+            else null
+        )
         val pkg = event.packageName
 
         // 拖动选区手柄时会连续触发事件，等选区稳定后再弹出
@@ -143,6 +218,152 @@ class TranslateAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Log.w(TAG, "显示自动翻译卡片失败", e)
         }
+    }
+
+    // ========================================================================
+    //  网页 / 浏览器：检测选中工具栏，自动点「复制」取词
+    // ========================================================================
+
+    /** 窗口变化后稍等再检查：拖动选区手柄时工具栏会隐藏，计时会重新开始 */
+    private fun scheduleToolbarCheck() {
+        if (!AutoTranslate.isEnabled(this) || !AutoTranslate.isWebEnabled(this)) return
+        pendingToolbar?.let { handler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingToolbar = null
+            checkToolbarAndTranslate()
+        }
+        pendingToolbar = task
+        handler.postDelayed(task, TOOLBAR_DELAY_MS)
+    }
+
+    private fun checkToolbarAndTranslate() {
+        if (toolbarCopyInProgress) return
+        val toolbar = findReadOnlySelectionToolbar()
+        if (toolbar == null) {
+            // 工具栏没了 = 选区结束；下次选中同样的词也会再弹
+            handledToolbarKey = null
+            return
+        }
+        if (toolbar.key == handledToolbarKey) return
+        // 普通应用会发选中事件，已经由 handleAutoTranslate 处理，这里不重复
+        if (lastSelectedText != null &&
+            System.currentTimeMillis() - lastSelectedAt < 1500 &&
+            lastSelectedPackage == toolbar.pkg
+        ) return
+
+        handledToolbarKey = toolbar.key
+
+        // 先看选中位置附近的文字：中文为主就不点「复制」，剪贴板完全不动
+        val nearby = textNearToolbar(toolbar)
+        if (nearby != null && AutoTranslate.isMostlyCjk(nearby)) {
+            Log.d(TAG, "选中位置附近是中文，不自动复制")
+            return
+        }
+
+        val clickedAt = System.currentTimeMillis()
+        if (!clickNodeOrAncestor(toolbar.copy)) return
+        toolbarCopyInProgress = true
+        val atBottom = AutoTranslate.cardAtBottom(
+            this, toolbar.bounds.exactCenterY() < resources.displayMetrics.heightPixels / 2f
+        )
+        val clearEnglish = AutoTranslate.clearEnglishAfterWebCopy(this)
+        handler.postDelayed({
+            clipboardReader.readFreshWithFocus(
+                since = clickedAt,
+                // 刚复制进来的内容不是英文（不会翻译）→ 清掉，不占剪贴板；英文按设置决定
+                clearIf = { t -> t.isNullOrBlank() || !AutoTranslate.isEnglish(t) || clearEnglish }
+            ) { text ->
+                toolbarCopyInProgress = false
+                val t = text?.trim()
+                if (t.isNullOrEmpty() || !AutoTranslate.isEnglish(t) || t == lastAutoText) return@readFreshWithFocus
+                lastAutoText = t
+                showOverlay(t, atBottom, toolbar.pkg)
+            }
+        }, COPY_SETTLE_MS)
+    }
+
+    /**
+     * 读取选中工具栏紧挨着的那一行文字（工具栏总是贴在选中内容的上方或下方）。
+     * 浏览器不报告选中了哪些字，但页面文字和位置是能读到的，用它来判断选中的大概是中文还是英文。
+     * 读不到时返回 null（按英文处理，复制后再判断）。
+     */
+    private fun textNearToolbar(toolbar: SelectionToolbar): String? {
+        val dm = resources.displayMetrics
+        val screenArea = dm.widthPixels.toLong() * dm.heightPixels
+        val main = try {
+            windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .mapNotNull { w ->
+                    val b = Rect().also { w.getBoundsInScreen(it) }
+                    val root = w.root
+                    if (root != null && root.packageName == toolbar.pkg &&
+                        b.width().toLong() * b.height() * 2 > screenArea
+                    ) root else null
+                }
+                .firstOrNull()
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val t = toolbar.bounds
+        val cx = t.centerX()
+        val d1 = (16 * dm.density).toInt()
+        val d2 = (40 * dm.density).toInt()
+        // 工具栏下方 / 上方各取两个点，找包含这些点的最小文字节点
+        val probes = listOf(cx to t.bottom + d1, cx to t.top - d1, cx to t.bottom + d2, cx to t.top - d2)
+
+        var best: String? = null
+        var bestArea = Long.MAX_VALUE
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(main) }
+        var visited = 0
+        val r = Rect()
+        while (queue.isNotEmpty() && visited < 3000) {
+            val node = queue.removeFirst()
+            visited++
+            node.getBoundsInScreen(r)
+            if (r.isEmpty) continue
+            val text = node.text?.toString()
+            if (!text.isNullOrBlank() && probes.any { (x, y) -> r.contains(x, y) }) {
+                val area = r.width().toLong() * r.height()
+                if (area < bestArea) {
+                    best = text
+                    bestArea = area
+                }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+        }
+        return best
+    }
+
+    private class SelectionToolbar(
+        val copy: AccessibilityNodeInfo,
+        val bounds: Rect,
+        val pkg: CharSequence?
+    ) {
+        val key = "$pkg@${bounds.flattenToString()}"
+    }
+
+    /** 在屏幕上的小窗口里找「只读文字的选中工具栏」（有复制，没有粘贴 / 剪切） */
+    private fun findReadOnlySelectionToolbar(): SelectionToolbar? {
+        val dm = resources.displayMetrics
+        val screenArea = dm.widthPixels.toLong() * dm.heightPixels
+        val list = try { windows.sortedByDescending { it.layer } } catch (_: Exception) { return null }
+        for (w in list) {
+            if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+            ) continue
+            val bounds = Rect()
+            w.getBoundsInScreen(bounds)
+            val area = bounds.width().toLong() * bounds.height()
+            if (area <= 0 || area * 2 > screenArea) continue
+            val root = w.root ?: continue
+            if (root.packageName == packageName) continue
+            val labels = mutableListOf<String?>()
+            collectLabels(root, labels, budget = intArrayOf(60))
+            if (!CopyButton.isReadOnlySelectionMenu(labels)) continue
+            val copy = findCopyButton(root, requireMenuSiblings = false) ?: continue
+            return SelectionToolbar(copy, bounds, root.packageName)
+        }
+        return null
     }
 
     private fun dismissOverlay() {
@@ -290,41 +511,102 @@ class TranslateAccessibilityService : AccessibilityService() {
             return false
         }
         val bounds = Rect()
+        val large = mutableListOf<AccessibilityNodeInfo>()
+
+        // 第 1 轮：小窗口（系统 / 浏览器的浮动工具栏都是独立小窗口）
         for (w in candidates) {
             if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
                 w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
             ) continue
             w.getBoundsInScreen(bounds)
             val area = bounds.width().toLong() * bounds.height()
-            if (area <= 0 || area * 2 > screenArea) continue
+            if (area <= 0) continue
             val root = w.root ?: continue
             if (root.packageName == packageName) continue
-            val copy = findCopyButton(root) ?: continue
+            if (area * 2 > screenArea) {
+                large += root
+                continue
+            }
+            val copy = findCopyButton(root, requireMenuSiblings = false) ?: continue
             if (clickNodeOrAncestor(copy)) {
                 Log.d(TAG, "已点击「复制」：${root.packageName}")
                 return true
             }
         }
+
+        // 第 2 轮：全屏窗口（部分 App 的长按菜单是全屏弹窗，如聊天气泡菜单）。
+        // 为避免点到网页 / 正文里的「复制」按钮，要求旁边还有「全选 / 分享 / 转发…」等菜单项
+        for (root in large) {
+            val copy = findCopyButton(root, requireMenuSiblings = true) ?: continue
+            if (clickNodeOrAncestor(copy)) {
+                Log.d(TAG, "已点击菜单中的「复制」：${root.packageName}")
+                return true
+            }
+        }
+
+        // 第 3 轮：没有工具栏时，请当前输入焦点所在的控件自己执行「复制」（仅限声明支持复制的控件）
+        try {
+            val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && focused.packageName != packageName &&
+                focused.actionList.any { it.id == AccessibilityNodeInfo.ACTION_COPY } &&
+                focused.performAction(AccessibilityNodeInfo.ACTION_COPY)
+            ) {
+                Log.d(TAG, "已通过 ACTION_COPY 复制：${focused.packageName}")
+                return true
+            }
+        } catch (_: Exception) { }
         return false
     }
 
-    /** 广度优先查找「复制」按钮（最多检查 300 个节点） */
-    private fun findCopyButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    /**
+     * 广度优先查找「复制」按钮。
+     * @param requireMenuSiblings 为 true 时，按钮附近（3 层父节点内）还必须有其他菜单项
+     */
+    private fun findCopyButton(
+        root: AccessibilityNodeInfo,
+        requireMenuSiblings: Boolean
+    ): AccessibilityNodeInfo? {
+        val limit = if (requireMenuSiblings) 1500 else 300
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 300) {
+        while (queue.isNotEmpty() && visited < limit) {
             val node = queue.removeFirst()
             visited++
             if (CopyButton.matches(
                     node.text?.toString(),
                     node.contentDescription?.toString(),
                     node.viewIdResourceName
-                ) && node.isVisibleToUser
+                ) && node.isVisibleToUser &&
+                (!requireMenuSiblings || hasMenuSiblings(node))
             ) return node
             for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
         }
         return null
+    }
+
+    /** 「复制」按钮附近是否还有其他选中菜单项（全选 / 分享 / 转发…），用来识别全屏弹窗里的菜单 */
+    private fun hasMenuSiblings(copy: AccessibilityNodeInfo): Boolean {
+        var container: AccessibilityNodeInfo? = copy.parent
+        var level = 0
+        while (container != null && level < 3) {
+            val labels = mutableListOf<String?>()
+            collectLabels(container, labels, budget = intArrayOf(40))
+            if (CopyButton.countMenuSiblings(labels) >= 1) return true
+            container = container.parent
+            level++
+        }
+        return false
+    }
+
+    private fun collectLabels(node: AccessibilityNodeInfo, out: MutableList<String?>, budget: IntArray) {
+        if (budget[0]-- <= 0) return
+        out += node.text?.toString()
+        out += node.contentDescription?.toString()
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectLabels(it, out, budget) }
+            if (budget[0] <= 0) return
+        }
     }
 
     /** 按钮文字所在节点不一定可点击，向上找最多 3 层可点击的父节点 */
@@ -345,8 +627,21 @@ class TranslateAccessibilityService : AccessibilityService() {
      * 主动获取当前选中文本（由外部调用）
      */
     fun fetchCurrentSelectedText(): String? {
-        val root = rootInActiveWindow ?: return null
-        return extractSelectedTextFromNode(root)
+        rootInActiveWindow?.let { root ->
+            if (root.packageName != packageName) {
+                extractSelectedTextFromNode(root)?.let { return it }
+            }
+        }
+        // 当前活动窗口里没有：检查屏幕上的其他应用窗口（分屏、小窗、弹窗等）
+        return try {
+            windows.sortedByDescending { it.layer }.firstNotNullOfOrNull { w ->
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@firstNotNullOfOrNull null
+                val root = w.root ?: return@firstNotNullOfOrNull null
+                if (root.packageName == packageName) null else extractSelectedTextFromNode(root)
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     companion object {
@@ -354,6 +649,12 @@ class TranslateAccessibilityService : AccessibilityService() {
 
         /** 选区稳定多久后自动弹出翻译 */
         private const val AUTO_DELAY_MS = 600L
+
+        /** 网页选中工具栏出现后等多久再自动取词（留出时间拖动选区手柄扩大选择） */
+        private const val TOOLBAR_DELAY_MS = 800L
+
+        /** 点击「复制」后等待剪贴板写入的时间 */
+        private const val COPY_SETTLE_MS = 250L
 
         /** 选中文字的缓存有效期：超过后点悬浮球改为读剪贴板，避免一直翻译很久以前选中的内容 */
         private const val SELECTION_TTL_MS = 60_000L
@@ -371,7 +672,8 @@ class TranslateAccessibilityService : AccessibilityService() {
         private var lastSelectedPackage: CharSequence? = null
 
         @Volatile
-        private var instance: TranslateAccessibilityService? = null
+        var instance: TranslateAccessibilityService? = null
+            private set
 
         /** 无障碍服务是否正在运行 */
         val isRunning: Boolean get() = instance != null
